@@ -1,0 +1,46 @@
+# Create the Slack app from this manifest: api.slack.com/apps > Create New App >
+# From an app manifest. See README.md for the remaining steps.
+display_information:
+  name: Discord bridge
+  description: Mirrors this channel with a Discord channel, both ways.
+  background_color: "#3f4a5c"
+features:
+  bot_user:
+    # Shown on bridged reactions ("Discord bridge reacted with :tada:").
+    display_name: Discord bridge
+    always_online: true
+  slash_commands:
+    - command: /bridge-link
+      description: Link your Slack and Discord accounts so mentions reach you on both
+      usage_hint: "[remove]"
+      should_escape: false
+oauth_config:
+  scopes:
+    bot:
+      - channels:history
+      - groups:history
+      - channels:read
+      - groups:read
+      - chat:write
+      - chat:write.customize
+      - users:read
+      - files:read
+      - files:write
+      - reactions:read
+      - reactions:write
+      - commands
+settings:
+  event_subscriptions:
+    bot_events:
+      - message.channels
+      - message.groups
+      - reaction_added
+      - reaction_removed
+      - member_joined_channel
+      - member_left_channel
+      - user_change
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

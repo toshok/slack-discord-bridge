@@ -1,0 +1,15 @@
+services:
+  bridge:
+    build: .
+    image: slack-discord-bridge:latest
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./bridge.toml:/config/bridge.toml:ro
+      - bridge-data:/data
+    # No ports: Socket Mode and the Discord gateway are outbound connections.
+    # To reach /healthz from the host, set health_addr = "0.0.0.0:8080" and add:
+    # ports: ["127.0.0.1:8080:8080"]
+
+volumes:
+  bridge-data:

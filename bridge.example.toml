@@ -1,0 +1,43 @@
+# Copy to bridge.toml and fill in the IDs. Secrets never go here: set
+# SLACK_BOT_TOKEN, SLACK_APP_TOKEN and DISCORD_BOT_TOKEN in the environment.
+
+db_path = "/data/bridge.db"
+# Serves GET /healthz with both connection states. Leave empty to disable.
+health_addr = "127.0.0.1:8080"
+log_level = "info"            # debug logs message bodies; info does not
+
+[[pair]]
+name = "main"
+slack_channel = "C0123456789"            # channel details > About > Channel ID
+discord_guild = "123456789012345678"     # right-click the server > Copy Server ID
+discord_channel = "234567890123456789"   # right-click the channel > Copy Channel ID
+
+[options]
+# Appended to sender names. Empty by default: bridged posts already carry
+# the APP/BOT badge on both sides.
+slack_name_suffix = ""        # Slack people as shown in Discord, e.g. " (Slack)"
+discord_name_suffix = ""      # Discord people as shown in Slack, e.g. " (Discord)"
+
+# Mentionable Discord roles named like "alice (slack)" so Discord people can
+# @-mention Slack-only people and they get a real Slack notification.
+standin_roles = true
+standin_role_format = "%s (slack)"
+
+bridge_other_bots = true
+
+# Discord inline replies: "quote" posts top-level in Slack with a one-line
+# quote that pings the replied-to Slack author; "thread" posts them as a Slack
+# thread reply under the replied-to message.
+discord_reply_mode = "quote"
+
+# Slack "also send to channel" replies: "thread" posts in the Discord thread
+# only; "thread_and_channel" also posts a copy in the channel.
+slack_broadcast_mode = "thread"
+
+# When a Slack reply opens a Discord thread on a Discord person's message,
+# add that person to the thread so they are notified, as Slack would.
+add_thread_members = true
+
+catchup = true
+catchup_max_age = "24h"
+catchup_max_messages = 200

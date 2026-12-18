@@ -1,0 +1,34 @@
+# Sample systemd unit for the bare binary.
+#   install -m 0755 bin/bridge /usr/local/bin/bridge
+#   install -d -m 0750 /etc/bridge
+#   cp bridge.toml /etc/bridge/ ; cp .env /etc/bridge/bridge.env ; chmod 0600 /etc/bridge/bridge.env
+# Set db_path = "/var/lib/bridge/bridge.db" in bridge.toml, then:
+#   systemctl enable --now bridge
+[Unit]
+Description=Slack-Discord bridge
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/bridge run -config /etc/bridge/bridge.toml
+EnvironmentFile=/etc/bridge/bridge.env
+DynamicUser=yes
+StateDirectory=bridge
+Restart=on-failure
+RestartSec=5
+KillSignal=SIGTERM
+TimeoutStopSec=45
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target
