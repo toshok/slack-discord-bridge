@@ -1,6 +1,7 @@
 package format
 
 import (
+	"regexp"
 	"strings"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -76,17 +77,44 @@ func cutPoint(s string, budget int) int {
 		max = i + utf8.RuneLen(r)
 	}
 	window := s[:max]
+	spans := unbreakable.FindAllStringIndex(s, -1)
+	inside := func(i int) bool {
+		for _, sp := range spans {
+			if i > sp[0] && i < sp[1] {
+				return true
+			}
+		}
+		return false
+	}
 	for _, sep := range []string{"\n\n", "\n", " "} {
-		if i := strings.LastIndex(window, sep); i > max/3 {
-			return i + len(sep)
+		w := window
+		for {
+			i := strings.LastIndex(w, sep)
+			if i <= max/3 {
+				break
+			}
+			if !inside(i) {
+				return i + len(sep)
+			}
+			w = w[:i]
 		}
 	}
 	if max == 0 {
 		_, size := utf8.DecodeRuneInString(s)
 		return size
 	}
+	// A hard cut: still avoid breaking a link or mention when possible.
+	for _, sp := range spans {
+		if max > sp[0] && max < sp[1] && sp[0] > max/3 {
+			return sp[0]
+		}
+	}
 	return max
 }
+
+// unbreakable matches what must not be split across messages: Slack
+// <links|labels> and <@mentions>, and Discord [labels](links).
+var unbreakable = regexp.MustCompile(`<[^<>\n]{1,500}>|\[[^\[\]\n]{0,500}\]\([^()\s]+\)`)
 
 // openFence reports whether s ends inside a ``` code block, and the
 // language tag that block was opened with.

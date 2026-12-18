@@ -217,3 +217,31 @@ func TestCompareSlackTS(t *testing.T) {
 }
 
 func lower(s string) string { return strings.ToLower(s) }
+
+func TestSeveralSlackThreadsFeedOneDiscordThread(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	s.SaveThread(ctx, Thread{"p", "1.000002", "D"}) // replies under the file part first
+	s.SaveThread(ctx, Thread{"p", "1.000001", "D"}) // then under the text part
+	if th, ok, _ := s.ThreadBySlack(ctx, "p", "1.000002"); !ok || th.DiscordThreadID != "D" {
+		t.Fatal("second slack thread not mapped")
+	}
+	if th, _, _ := s.ThreadByDiscord(ctx, "p", "D"); th.SlackThreadTS != "1.000001" {
+		t.Fatalf("discord replies should go to the earliest part, got %s", th.SlackThreadTS)
+	}
+}
+
+func TestSetFileShareTS(t *testing.T) {
+	ctx := context.Background()
+	s := open(t)
+	s.SaveParts(ctx, []Part{{PairID: "p", SlackFileID: "F1", DiscordMessageID: "m", DiscordChannelID: "c", FilesOnly: true, Origin: OriginDiscord, OriginUserID: "u"}})
+	if ok, err := s.SetFileShareTS(ctx, "F1", "5.5"); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if ok, _ := s.SetFileShareTS(ctx, "F1", "6.6"); ok {
+		t.Fatal("a known ts must not be overwritten")
+	}
+	if got, _ := s.MessageBySlack(ctx, "p", "5.5"); len(got) != 1 {
+		t.Fatalf("%+v", got)
+	}
+}

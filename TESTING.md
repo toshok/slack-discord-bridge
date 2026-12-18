@@ -41,6 +41,12 @@ No credentials for a test Slack workspace or Discord server were available while
   - broadcast modes;
   - routing that drops other channels, and serial ordering of a burst of replies;
   - catch-up replay that delivers exactly once.
+- **Retries and recovery** (`internal/router`, both adapters):
+  - a failure after the platform accepted the post never produces a second copy;
+  - discordgo does not resend a post after a 502;
+  - the bridge never treats one of its own posts as a thread root to bridge;
+  - Slack replies under a Discord message's text and under its file share one Discord thread;
+  - edits that add a caption or remove all text are handled.
 - **Slack adapter** (`internal/slackside`):
   - event translation for every handled subtype, including unfurl updates, tombstones, own-bot filtering and shared-message attachments;
   - the upload flow sending `username`/`icon_url`;
@@ -138,6 +144,8 @@ Tick these off by hand. The items marked ⚠ are behaviours the platform documen
 - [ ] A person leaves the Slack channel, and their role is deleted within a few seconds.
 
 **Milestone 7: hardening**
+- [ ] Post a Discord message with text and an image. In Slack, reply under the image, then under the text: both replies land in one Discord thread. Reply in that thread on Discord: the reply goes under the text in Slack.
+- [ ] Disconnect the network for 5 minutes while both sides post, then reconnect. The log shows `reconnect catch-up`, and every missed message arrives once.
 - [ ] Stop the bridge, post on both sides including a thread reply, then start it again. The missed messages arrive exactly once, in order.
 - [ ] Post a burst of 20 messages quickly. All arrive in order. Rate-limit retries appear as `retrying` log lines, not as drops.
 - [ ] SIGTERM while busy: the queue drains and the process exits cleanly.

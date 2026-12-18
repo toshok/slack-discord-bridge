@@ -289,3 +289,39 @@ func TestErrorsDoNotLeakWebhookToken(t *testing.T) {
 		t.Fatal("400 should not be retryable")
 	}
 }
+
+func TestBadGatewayIsNotResentByLibrary(t *testing.T) {
+	c := newTestClient(t)
+	ft := &fakeTransport{respond: func(r *recorded) (int, any) { return 502, nil }}
+	c.S.Client = &http.Client{Transport: ft}
+	_, err := Sink{C: c, ChannelID: "200"}.Post(context.Background(), "", router.DiscordPost{Text: "x"})
+	var re *router.RetryableError
+	if !errors.As(err, &re) || !re.Ambiguous {
+		t.Fatalf("502 may have posted; want ambiguous, got %#v", err)
+	}
+	if n := len(ft.requests); n != 1 {
+		t.Fatalf("library resent the post %d times", n)
+	}
+}
+
+func TestFindPostedMatchesOwnWebhookPost(t *testing.T) {
+	c := newTestClient(t)
+	ft := &fakeTransport{respond: func(r *recorded) (int, any) {
+		if r.Method == "GET" && r.Path == "/api/v9/channels/6000/messages" {
+			return 200, []any{
+				map[string]any{"id": "7001", "content": "hello", "webhook_id": "999", "author": map[string]any{"id": "999", "username": "Dave"}},
+				map[string]any{"id": "7002", "content": "hello", "webhook_id": "777", "author": map[string]any{"id": "777", "username": "Eve"}},
+				map[string]any{"id": "7003", "content": "hello", "webhook_id": "777", "author": map[string]any{"id": "777", "username": "Dave"}},
+			}
+		}
+		return 404, map[string]any{"code": 0, "message": "unexpected " + r.Method + " " + r.Path}
+	}}
+	c.S.Client = &http.Client{Transport: ft}
+	id, ok := Sink{C: c, ChannelID: "200"}.FindPosted(context.Background(), "6000", router.DiscordPost{Text: "hello", Username: "Dave"}, time.Now())
+	if !ok || id != "7003" {
+		t.Fatalf("got %q %v", id, ok)
+	}
+	if q := ft.requests[0].Query; !strings.Contains(q, "after=") {
+		t.Fatalf("query %q", q)
+	}
+}

@@ -331,3 +331,72 @@ func TestCatchUpOrdersCapsAndIncludesReplies(t *testing.T) {
 		t.Fatalf("cap kept the wrong end: %+v", evs)
 	}
 }
+
+func TestFetchMessageRefusesOwnPosts(t *testing.T) {
+	api := newFakeAPI(t, map[string]func(map[string]string) any{
+		"conversations.history": func(map[string]string) any {
+			return map[string]any{"ok": true, "messages": []any{map[string]any{"type": "message", "ts": "5.5", "bot_id": "BSELF", "username": "Dave", "text": ""}}}
+		},
+	})
+	c := api.client()
+	c.Self = Self{UserID: "USELF", BotID: "BSELF"}
+	if _, err := c.FetchMessage(context.Background(), "C", "5.5"); !errors.Is(err, router.ErrNotFound) {
+		t.Fatalf("own post must not be a bridgeable root: %v", err)
+	}
+}
+
+func TestFindPostedMatchesOnlyOwnIdenticalPost(t *testing.T) {
+	api := newFakeAPI(t, map[string]func(map[string]string) any{
+		"conversations.replies": func(f map[string]string) any {
+			return map[string]any{"ok": true, "messages": []any{
+				map[string]any{"type": "message", "ts": "1.1", "user": "UROOT", "text": "root"},
+				map[string]any{"type": "message", "ts": "1.2", "user": "UBOB", "text": "hello"},
+				map[string]any{"type": "message", "ts": "1.3", "bot_id": "BSELF", "username": "Eve", "text": "hello"},
+				map[string]any{"type": "message", "ts": "1.4", "bot_id": "BSELF", "username": "Dave", "text": "hello"},
+			}}
+		},
+	})
+	c := api.client()
+	c.Self = Self{UserID: "USELF", BotID: "BSELF"}
+	ts, ok := c.FindPosted(context.Background(), "C", router.SlackPost{Text: "hello", Username: "Dave", ThreadTS: "1.1"}, time.Now())
+	if !ok || ts != "1.4" {
+		t.Fatalf("got %q %v", ts, ok)
+	}
+	if f := api.forms["conversations.replies"][0]; f["ts"] != "1.1" || f["oldest"] == "" {
+		t.Fatalf("form %v", f)
+	}
+}
+
+func TestServerErrorsAreAmbiguous(t *testing.T) {
+	api := newFakeAPI(t, map[string]func(map[string]string) any{
+		"chat.postMessage": func(map[string]string) any { return 503 },
+	})
+	c := api.client()
+	_, err := c.PostMessage(context.Background(), "C", router.SlackPost{Text: "x"})
+	var re *router.RetryableError
+	if !errors.As(err, &re) || !re.Ambiguous {
+		t.Fatalf("a 5xx may have posted; it must be checked before a retry: %#v", err)
+	}
+}
+
+func TestOwnFileShareEventRecordsTS(t *testing.T) {
+	c := (&fakeSlackAPI{}).clientNoServer()
+	c.Self = Self{UserID: "USELF", BotID: "BSELF"}
+	var gotID, gotTS string
+	h := Handlers{
+		Allowed:    func(string) bool { return true },
+		Dispatch:   func(event.Event) { t.Fatal("own share must not be bridged") },
+		FileShared: func(id, ts string) { gotID, gotTS = id, ts },
+	}
+	payload := `{"event_id":"Ev1","event":{"type":"message","subtype":"file_share","channel":"C","bot_id":"BSELF","ts":"7.7","files":[{"id":"F9"}]}}`
+	c.handleEventsAPI(context.Background(), []byte(payload), h)
+	if gotID != "F9" || gotTS != "7.7" || c.sharedAt("F9") != "7.7" {
+		t.Fatalf("got %q %q", gotID, gotTS)
+	}
+}
+
+func (f *fakeSlackAPI) clientNoServer() *Client {
+	c := New("xoxb-test", "xapp-test", "http://127.0.0.1:1/", slog.New(slog.NewTextHandler(io.Discard, nil)))
+	c.Translator = translator()
+	return c
+}

@@ -33,6 +33,7 @@ type fakeSlack struct {
 	nextTS    int
 	messages  map[string]*event.Event // for FetchMessage
 	failPosts int                     // fail this many posts with a retryable error
+	landFail  int                     // post, then fail this many with an ambiguous error
 	noDelete  bool
 }
 
@@ -49,7 +50,21 @@ func (f *fakeSlack) PostMessage(ctx context.Context, ch string, m SlackPost) (st
 	}
 	ts := f.ts()
 	f.calls = append(f.calls, slackCall{Op: "post", Channel: ch, TS: ts, Text: m.Text, ThreadTS: m.ThreadTS, Username: m.Username, IconURL: m.IconURL})
+	if f.landFail > 0 {
+		f.landFail--
+		return "", Ambiguous(errors.New("timeout"))
+	}
 	return ts, nil
+}
+func (f *fakeSlack) FindPosted(ctx context.Context, ch string, m SlackPost, since time.Time) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.calls {
+		if c.Op == "post" && c.Text == m.Text && c.ThreadTS == m.ThreadTS && c.Username == m.Username {
+			return c.TS, true
+		}
+	}
+	return "", false
 }
 func (f *fakeSlack) UpdateMessage(ctx context.Context, ch, ts, text string) error {
 	f.mu.Lock()
@@ -124,6 +139,7 @@ type fakeDiscord struct {
 	nextID    int
 	messages  map[string]*event.Event
 	failPosts int
+	landFail  int
 }
 
 func newFakeDiscord() *fakeDiscord {
@@ -145,7 +161,21 @@ func (f *fakeDiscord) Post(ctx context.Context, threadID string, m DiscordPost) 
 		files = append(files, u.Name)
 	}
 	f.calls = append(f.calls, discordCall{Op: "post", ThreadID: threadID, MessageID: id, Text: m.Text, Username: m.Username, AvatarURL: m.AvatarURL, Pings: m.Pings, Files: files})
+	if f.landFail > 0 {
+		f.landFail--
+		return "", Ambiguous(errors.New("502"))
+	}
 	return id, nil
+}
+func (f *fakeDiscord) FindPosted(ctx context.Context, threadID string, m DiscordPost, since time.Time) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, c := range f.calls {
+		if c.Op == "post" && c.Text == m.Text && c.ThreadID == threadID && c.Username == m.Username {
+			return c.MessageID, true
+		}
+	}
+	return "", false
 }
 func (f *fakeDiscord) Edit(ctx context.Context, threadID, id, text string, pings []string) error {
 	f.mu.Lock()
@@ -790,5 +820,165 @@ func TestCatchUpReplayIsExactlyOnce(t *testing.T) {
 	c, _, _ := h.store.Cursor(context.Background(), "main")
 	if c.SlackTS != "1.000002" || c.DiscordMessageID != "400000000000000002" {
 		t.Fatalf("cursor %+v", c)
+	}
+}
+
+func TestAmbiguousFailureDoesNotDuplicate(t *testing.T) {
+	h := newHarness(t)
+	h.discord.landFail = 1
+	h.handle(slackMsg("1.000001", "UALICE", "hello"))
+	if p := h.discord.ops("post"); len(p) != 1 {
+		t.Fatalf("discord posts %+v", p)
+	}
+	if parts, _ := h.store.MessageBySlack(context.Background(), "main", "1.000001"); len(parts) != 1 || parts[0].DiscordMessageID == "" {
+		t.Fatalf("mapping %+v", parts)
+	}
+	h.slack.landFail = 1
+	h.handle(discordMsg("400000000000000001", "201", "hi"))
+	if p := h.slack.ops("post"); len(p) != 1 {
+		t.Fatalf("slack posts %+v", p)
+	}
+	// A plain rate limit is retried without looking first.
+	h.slack.failPosts = 1
+	h.handle(discordMsg("400000000000000002", "201", "again"))
+	if p := h.slack.ops("post"); len(p) != 2 {
+		t.Fatalf("slack posts %+v", p)
+	}
+}
+
+// A Discord message with text and a file is two Slack messages. Slack
+// replies under either of them must end up in one Discord thread, and
+// Discord replies must go to one Slack thread.
+func TestSlackRepliesUnderEitherPartShareOneDiscordThread(t *testing.T) {
+	h := newHarness(t)
+	m := discordMsg("400000000000000001", "201", "photo:")
+	m.Files = []event.File{{Name: "a.png"}}
+	h.handle(m)
+	textTS := h.slack.ops("post")[0].TS
+	fileTS := h.slack.ops("upload")[0].TS
+
+	r1 := slackMsg("1700009000.000001", "UBOB", "nice pic")
+	r1.ThreadID = fileTS
+	h.handle(r1)
+	r2 := slackMsg("1700009000.000002", "UCAROL", "where is that?")
+	r2.ThreadID = textTS
+	h.handle(r2)
+
+	if th := h.discord.ops("thread"); len(th) != 1 || th[0].MessageID != "400000000000000001" {
+		t.Fatalf("threads %+v", th)
+	}
+	if mem := h.discord.ops("member"); len(mem) != 1 {
+		t.Fatalf("members %+v", mem)
+	}
+	posts := h.discord.ops("post")
+	if len(posts) != 2 || posts[0].ThreadID != "400000000000000001" || posts[1].ThreadID != "400000000000000001" {
+		t.Fatalf("posts %+v", posts)
+	}
+	reply := discordMsg("400000000000000009", "201", "the beach")
+	reply.ThreadID = "400000000000000001"
+	h.handle(reply)
+	got := h.slack.ops("post")
+	if last := got[len(got)-1]; last.ThreadTS != textTS {
+		t.Fatalf("discord reply went to %s, want the text part %s", last.ThreadTS, textTS)
+	}
+}
+
+// When Slack cannot fetch a root (it is one of the bridge's own posts it
+// has no record of, or gone), the reply still arrives, at top level, and
+// the root is never re-bridged.
+func TestSlackReplyUnderUnfetchableRoot(t *testing.T) {
+	h := newHarness(t)
+	r := slackMsg("1.000002", "UBOB", "reply")
+	r.ThreadID = "1.000001"
+	h.handle(r)
+	p := h.discord.ops("post")
+	if len(p) != 1 || p[0].Text != "reply" || p[0].ThreadID != "" {
+		t.Fatalf("posts %+v", p)
+	}
+}
+
+func TestSlackEditAddsCaptionToImageOnlyPost(t *testing.T) {
+	h := newHarness(t)
+	m := slackMsg("1.000001", "UALICE", "")
+	m.Files = []event.File{{Name: "cat.png", Size: 10}}
+	h.handle(m)
+	post := h.discord.ops("post")[0]
+	ed := m
+	ed.Kind = event.Edit
+	ed.Text = "my cat"
+	h.handle(ed)
+	e := h.discord.ops("edit")
+	if len(e) != 1 || e[0].MessageID != post.MessageID || e[0].Text != "my cat" {
+		t.Fatalf("edits %+v", e)
+	}
+	if n := len(h.discord.ops("post")); n != 1 {
+		t.Fatalf("caption should edit, not post: %d posts", n)
+	}
+	// Removing the caption again clears it; the image stays.
+	ed2 := m
+	ed2.Kind = event.Edit
+	h.handle(ed2)
+	e = h.discord.ops("edit")
+	if len(e) != 2 || e[1].Text != "" || len(h.discord.ops("delete")) != 0 {
+		t.Fatalf("edits %+v deletes %+v", e, h.discord.ops("delete"))
+	}
+}
+
+func TestDiscordEditAddsAndRemovesTextAroundFiles(t *testing.T) {
+	h := newHarness(t)
+	m := discordMsg("400000000000000001", "201", "")
+	m.Files = []event.File{{Name: "a.png"}}
+	h.handle(m)
+	ed := m
+	ed.Kind = event.Edit
+	ed.Text = "caption"
+	h.handle(ed)
+	posts := h.slack.ops("post")
+	if len(posts) != 1 || posts[0].Text != "caption" || posts[0].Username != "d-201" {
+		t.Fatalf("posts %+v", posts)
+	}
+	ed2 := m
+	ed2.Kind = event.Edit
+	h.handle(ed2)
+	if u := h.slack.ops("update"); len(u) != 0 {
+		t.Fatalf("Slack rejects empty updates: %+v", u)
+	}
+	if d := h.slack.ops("delete"); len(d) != 1 || d[0].TS != posts[0].TS {
+		t.Fatalf("deletes %+v", d)
+	}
+	if d := h.slack.ops("delete_file"); len(d) != 0 {
+		t.Fatalf("file removed: %+v", d)
+	}
+}
+
+func TestDiscordReplyToSlackBotQuotesName(t *testing.T) {
+	h := newHarness(t)
+	bot := slackMsg("1.000001", "B0123", "deploy done")
+	bot.Author.Name = "ci"
+	h.handle(bot)
+	target := h.discord.ops("post")[0]
+	msg := discordMsg("400000000000000030", "201", "thanks")
+	msg.ReplyTo = &event.Reference{MessageID: target.MessageID, AuthorName: "ci", Text: "deploy done"}
+	h.handle(msg)
+	if p := h.slack.ops("post")[0]; p.Text != "&gt; *ci*: deploy done\nthanks" {
+		t.Fatalf("got %q", p.Text)
+	}
+}
+
+func TestThreadModeReplyEditStaysInThread(t *testing.T) {
+	h := newHarness(t, func(o *config.Options) { o.DiscordReplyMode = "thread" })
+	h.handle(slackMsg("1.000001", "UALICE", "question"))
+	target := h.discord.ops("post")[0]
+	msg := discordMsg("400000000000000030", "201", "short")
+	msg.ReplyTo = &event.Reference{MessageID: target.MessageID, AuthorName: "ualice", Text: "question"}
+	h.handle(msg)
+	ed := msg
+	ed.Kind = event.Edit
+	ed.Text = strings.Repeat("word ", 1000)
+	h.handle(ed)
+	for _, p := range h.slack.ops("post") {
+		if p.ThreadTS != "1.000001" {
+			t.Fatalf("part outside thread: %+v", p)
+		}
 	}
 }

@@ -19,6 +19,7 @@ CREATE TABLE messages (
 );
 CREATE INDEX messages_slack ON messages (pair_id, slack_ts);
 CREATE INDEX messages_discord ON messages (pair_id, discord_message_id);
+CREATE INDEX messages_slack_file ON messages (slack_file_id) WHERE slack_file_id IS NOT NULL;
 CREATE UNIQUE INDEX messages_slack_part ON messages (pair_id, slack_ts, part_index) WHERE origin = 'slack';
 CREATE UNIQUE INDEX messages_discord_part ON messages (pair_id, discord_message_id, part_index) WHERE origin = 'discord';
 
@@ -28,7 +29,10 @@ CREATE TABLE threads (
     discord_thread_id TEXT NOT NULL,
     PRIMARY KEY (pair_id, slack_thread_ts)
 );
-CREATE UNIQUE INDEX threads_discord ON threads (pair_id, discord_thread_id);
+-- Not unique: one Discord message can have several Slack parts (text, then
+-- files), and Slack people may thread under any of them. All of those Slack
+-- threads feed the one Discord thread; Discord replies go to the earliest.
+CREATE INDEX threads_discord ON threads (pair_id, discord_thread_id);
 
 -- Who reacted with what. slack_ts is the Slack ts of the message's first
 -- part, which identifies the bridged message from either side.

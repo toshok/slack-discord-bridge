@@ -60,22 +60,49 @@ func DiscordToSlack(text string, r ToSlack) SlackText {
 }
 
 // quoteBlocks rewrites Discord's ">>> " (quote the rest of the message) as a
-// per-line marker, since Slack quotes line by line.
+// per-line marker, since Slack quotes line by line. Lines inside a code
+// block never start a quote: ">>> " there is a Python prompt.
 func quoteBlocks(s string) string {
 	lines := strings.Split(s, "\n")
-	rest := false
+	rest, inFence := false, false
 	for i, l := range lines {
 		switch {
 		case rest:
 			lines[i] = "\uE004" + l
+		case inFence:
 		case strings.HasPrefix(l, ">>> "):
 			rest = true
 			lines[i] = "\uE004" + l[4:]
 		case strings.HasPrefix(l, "> "):
 			lines[i] = "\uE004" + l[2:]
 		}
+		if strings.Count(l, "```")%2 == 1 {
+			inFence = !inFence
+		}
 	}
 	return strings.Join(lines, "\n")
+}
+
+// trimURL splits trailing punctuation off a bare URL, as both platforms'
+// own link detection does: "(see https://x.y/a)." links https://x.y/a.
+func trimURL(u string) (link, trail string) {
+	end := len(u)
+	for end > 0 {
+		c := u[end-1]
+		switch {
+		case strings.IndexByte(".,;:!?'\"*_~", c) >= 0:
+			end--
+			continue
+		case c == ')' && strings.Count(u[:end], "(") < strings.Count(u[:end], ")"):
+			end--
+			continue
+		case c == ']' && strings.Count(u[:end], "[") < strings.Count(u[:end], "]"):
+			end--
+			continue
+		}
+		break
+	}
+	return u[:end], u[end:]
 }
 
 func codeToSlack(code string) string {
@@ -135,7 +162,8 @@ func discordPlainToSlack(s string, r ToSlack, out *SlackText) string {
 		return m
 	})
 	s = urlRe.ReplaceAllStringFunc(s, func(m string) string {
-		return keep("<" + escapeSlack(m) + ">")
+		link, trail := trimURL(m)
+		return keep("<"+escapeSlack(link)+">") + trail
 	})
 	s = escapeSlack(s)
 	s = discordHeading.ReplaceAllString(s, "\uE010${1}\uE010")

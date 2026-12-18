@@ -35,6 +35,9 @@ This file records where the build departs from `PLAN.md`, and why. Most departur
 - **Link previews.** Previews are not bridged. Each platform makes its own from the URL, so readers see the preview native to their platform. If a Discord author suppresses a preview with `<url>`, the bridge suppresses the unfurl in Slack.
 - **Attachments ride on the first part** of a split message, as they would in a native post, so later edits that change the part count never delete them.
 - **Forwards, embeds, stickers and polls** from Discord arrive as short quoted text rather than as empty messages.
+- **One Discord message, one Discord thread.** A Discord message with both text and a file becomes two Slack messages: the text, then the file posted under the sender's name. Slack people may reply under either one. Both replies land in the same Discord thread, and Discord replies go back under the text. For that reason the `threads` table allows several Slack threads to point at one Discord thread.
+- **Retries never duplicate.** After a timeout or a 5xx, the post may already have gone through. Before retrying, the bridge looks for its own matching post from the last few seconds, and only resends if it finds none. discordgo's built-in resend after a 502 is turned off for this reason. Rate limits are retried straight away, since the platform did nothing.
+- **Python prompts and links.** `>>>` inside a Discord code block is code, not a quote. Trailing punctuation and unbalanced brackets are kept out of bridged links, as both platforms' own link detection does. Long messages are never split inside a link or mention.
 - **Name suffix.** There are two options, `slack_name_suffix` and `discord_name_suffix`, so a suffix can be shown on one side only. The plan's single `name_suffix` still works and fills whichever of the two is unset. Both are empty by default.
 - **App names.** The Slack app is named "Discord bridge" in the manifest, and the README suggests "Slack bridge" for the Discord bot. Wherever the bridge has to show its own name, for example on a mirrored reaction ("Discord bridge reacted with 👍"), it then reads as "people over there did this".
 
@@ -84,5 +87,6 @@ These are platform limits rather than missing features. The README repeats them.
 - Slack does not show "(edited)" on bot messages.
 - Slack's autocomplete cannot list Discord people.
 - Typing indicators, presence, pins and "remove all reactions" are not bridged.
-- Catch-up replays missed messages only. Edits, deletes and reactions made during downtime are not replayed. Slack history only returns thread roots, so missed replies are caught up only in threads whose root falls inside the catch-up window.
+- Catch-up replays missed messages only, both at startup and after a connection drop that lost events. Discord drops events when a session cannot be resumed, and Slack drops them when an outage outlasts its retries. Edits, deletes and reactions made during the gap are not replayed. Slack history only returns thread roots, so missed replies are caught up only in threads whose root falls inside the catch-up window.
+- If Slack never reports where a file the bridge uploaded was shared, that file has no known message for a while. The bridge records it once its own `file_share` event arrives. Until then, a Slack reply under that file is posted top-level in Discord. The root is never re-bridged.
 - If a Slack admin deletes a bridged copy of a Discord message, the Discord original stays. Moderating one side does not delete people's posts on the other.

@@ -44,6 +44,12 @@ type Client struct {
 	BridgeOtherBots bool
 
 	connected atomic.Bool
+	lostAt    time.Time // guarded by mu
+	readyOnce bool      // guarded by mu
+
+	// Reconnected is called when the gateway starts a new session after
+	// losing one (a resume loses nothing), with the time it was lost.
+	Reconnected func(lostAt time.Time)
 
 	mu       sync.RWMutex
 	webhooks map[string]*discordgo.Webhook // bridged channel -> webhook
@@ -69,7 +75,11 @@ func New(token, guildID string, log *slog.Logger) (*Client, error) {
 	s.SyncEvents = true
 	s.ShouldReconnectOnError = true
 	s.ShouldRetryOnRateLimit = true
-	s.MaxRestRetries = 3
+	// discordgo would resend a request after a 502, which for a webhook
+	// post can duplicate a message. The worker retries instead, and checks
+	// first whether the post landed.
+	s.MaxRestRetries = 0
+	s.Client = &http.Client{Timeout: 2 * time.Minute} // large uploads
 	s.LogLevel = discordgo.LogError
 	return &Client{
 		S: s, GuildID: guildID, log: log.With("side", "discord"),
@@ -90,6 +100,18 @@ func (c *Client) Open(ctx context.Context) error {
 		if r.Application != nil {
 			c.AppID = r.Application.ID
 		}
+		// A Ready after the first means the old session could not be
+		// resumed, and the events in between were lost.
+		c.mu.Lock()
+		again, lost := c.readyOnce, c.lostAt
+		c.readyOnce = true
+		c.mu.Unlock()
+		if again && c.Reconnected != nil {
+			if lost.IsZero() {
+				lost = time.Now()
+			}
+			go c.Reconnected(lost)
+		}
 	})
 	c.S.AddHandler(func(s *discordgo.Session, g *discordgo.GuildCreate) {
 		if g.ID == c.GuildID {
@@ -104,7 +126,11 @@ func (c *Client) Open(ctx context.Context) error {
 		c.log.Info("connection state", "state", "connected")
 	})
 	c.S.AddHandler(func(s *discordgo.Session, e *discordgo.Disconnect) {
-		c.connected.Store(false)
+		if c.connected.Swap(false) {
+			c.mu.Lock()
+			c.lostAt = time.Now()
+			c.mu.Unlock()
+		}
 		c.log.Info("connection state", "state", "disconnected")
 	})
 	c.S.AddHandler(func(s *discordgo.Session, e *discordgo.Resumed) {
@@ -247,6 +273,28 @@ func (s Sink) Post(ctx context.Context, threadID string, m router.DiscordPost) (
 		return "", classify(err)
 	}
 	return msg.ID, nil
+}
+
+// FindPosted looks for a webhook post matching m made since the given time,
+// after a failure that may have come after Discord accepted it.
+func (s Sink) FindPosted(ctx context.Context, threadID string, m router.DiscordPost, since time.Time) (string, bool) {
+	ch := s.ChannelID
+	if threadID != "" {
+		ch = threadID
+	}
+	msgs, err := s.C.S.ChannelMessages(ch, 50, "", SnowflakeAt(since), "", discordgo.WithContext(ctx))
+	if err != nil {
+		s.C.log.Warn("could not check for an earlier post", "err", classify(err))
+		return "", false
+	}
+	name := SanitizeName(m.Username)
+	for _, msg := range msgs {
+		if s.C.isOurWebhook(msg.WebhookID) && msg.Content == m.Text && msg.Author != nil && msg.Author.Username == name &&
+			len(msg.Attachments) == len(m.Files) {
+			return msg.ID, true
+		}
+	}
+	return "", false
 }
 
 // Edit edits a webhook message, unarchiving its thread if needed.
@@ -404,12 +452,15 @@ func toMember(guildID string, m *discordgo.Member) identity.DiscordMember {
 	if m.User == nil {
 		return identity.DiscordMember{}
 	}
-	if m.GuildID == "" {
-		m.GuildID = guildID
+	// Work on a copy: m may be shared with discordgo's state, and the
+	// guild avatar URL needs the guild ID set.
+	cp := *m
+	if cp.GuildID == "" {
+		cp.GuildID = guildID
 	}
 	return identity.DiscordMember{
 		ID: m.User.ID, Nick: m.Nick, GlobalName: m.User.GlobalName, Username: m.User.Username,
-		AvatarURL: m.AvatarURL("128"), IsBot: m.User.Bot,
+		AvatarURL: cp.AvatarURL("128"), IsBot: m.User.Bot,
 	}
 }
 
@@ -541,8 +592,11 @@ func classify(err error) error {
 	}
 	var re *discordgo.RESTError
 	if errors.As(err, &re) {
-		if re.Response != nil && (re.Response.StatusCode >= 500 || re.Response.StatusCode == 429) {
+		if re.Response != nil && re.Response.StatusCode == 429 {
 			return router.Retryable(cleanREST(re), 0)
+		}
+		if re.Response != nil && re.Response.StatusCode >= 500 {
+			return router.Ambiguous(cleanREST(re)) // may have acted
 		}
 		if re.Message != nil && (re.Message.Code == discordgo.ErrCodeUnknownMessage || re.Message.Code == discordgo.ErrCodeUnknownChannel) {
 			return fmt.Errorf("%w: %v", router.ErrNotFound, cleanREST(re))
@@ -550,8 +604,12 @@ func classify(err error) error {
 		return cleanREST(re)
 	}
 	var ne net.Error
-	if errors.As(err, &ne) {
-		return router.Retryable(scrub(err), 0)
+	if errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) {
+		return router.Ambiguous(scrub(err))
+	}
+	// discordgo reports a 502 as a plain string error (with the body).
+	if strings.HasPrefix(err.Error(), "Exceeded Max retries HTTP") {
+		return router.Ambiguous(errors.New("discord: HTTP 502 bad gateway"))
 	}
 	return scrub(err)
 }

@@ -73,6 +73,15 @@ func runBridge(cfg config.Config, log *slog.Logger) error {
 	rt := router.New(log, workers...)
 	g := &gate{rt: rt}
 
+	// After a connection drop that lost events (a Discord session that could
+	// not resume, or a Slack outage longer than its retries), replay what
+	// that side posted in the gap. Anything already bridged is skipped.
+	dc.Reconnected = func(lost time.Time) {
+		for _, p := range cfg.Pairs {
+			replayGap(ctx, cfg, sc, dc, p, event.Discord, lost, g.Dispatch, log)
+		}
+	}
+
 	dc.Run(ctx, discordside.Handlers{
 		Dispatch: g.Dispatch,
 		Allowed:  func(ch string) bool { return rt.Allowed(event.Discord, ch) },
@@ -106,6 +115,18 @@ func runBridge(cfg config.Config, log *slog.Logger) error {
 			MembersChanged: func(string) { dir.RequestSync() },
 			UserChanged:    dir.SlackUserChanged,
 			SlashCommand:   slashCommand(dir),
+			FileShared: func(fileID, ts string) {
+				if ok, err := st.SetFileShareTS(ctx, fileID, ts); err != nil {
+					log.Warn("recording file share", "err", err)
+				} else if ok {
+					log.Info("file share ts recorded late", "file", fileID, "ts", ts)
+				}
+			},
+			Reconnected: func(lost time.Time) {
+				for _, p := range cfg.Pairs {
+					replayGap(ctx, cfg, sc, dc, p, event.Slack, lost, g.Dispatch, log)
+				}
+			},
 		})
 	}()
 
@@ -118,13 +139,18 @@ func runBridge(cfg config.Config, log *slog.Logger) error {
 	g.Open()
 	log.Info("bridge running", "pairs", len(cfg.Pairs), "version", version)
 
+	var exitErr error
 	select {
 	case <-ctx.Done():
 		log.Info("shutting down: draining queue")
 	case err := <-slackDone:
-		if err != nil {
-			log.Error("slack connection ended", "err", err)
+		// Socket Mode reconnects by itself; it only gives up for good
+		// reasons (bad token). Exit non-zero so a supervisor notices.
+		if err == nil {
+			err = errors.New("slack connection ended")
 		}
+		log.Error("slack connection ended; shutting down", "err", err)
+		exitErr = err
 	}
 	g.Close()
 	dc.Close()
@@ -137,13 +163,17 @@ func runBridge(cfg config.Config, log *slog.Logger) error {
 		log.Warn("queue not drained within 30s; stopping anyway")
 		cancelWork()
 	}
-	return nil
+	return exitErr
 }
 
 // gate holds live events until catch-up has been queued, so replayed
 // history goes first, and drops events once shutdown begins.
+//
+// Once open, dispatchers share a read lock, so one source waiting on a full
+// queue does not hold up another. Close takes the write lock, so no
+// dispatch is in flight when the queues are closed.
 type gate struct {
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	rt     *router.Router
 	open   bool
 	closed bool
@@ -151,6 +181,13 @@ type gate struct {
 }
 
 func (g *gate) Dispatch(ev event.Event) {
+	g.mu.RLock()
+	if g.open && !g.closed {
+		g.rt.Dispatch(ev)
+		g.mu.RUnlock()
+		return
+	}
+	g.mu.RUnlock()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	switch {
@@ -217,6 +254,37 @@ func catchUp(ctx context.Context, cfg config.Config, st *store.Store, sc *slacks
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.Before(out[j].Time) })
 	log.Info("catch-up", "pair", p.Name, "slack", len(sEvs), "discord", len(dEvs))
 	return out
+}
+
+// replayGap fetches what one side posted after a connection drop and
+// dispatches it. It starts a little before the drop, as the last events
+// before it may not have been delivered either.
+func replayGap(ctx context.Context, cfg config.Config, sc *slackside.Client, dc *discordside.Client, p config.Pair,
+	side event.Platform, lost time.Time, dispatch func(event.Event), log *slog.Logger) {
+	if !cfg.Options.Catchup {
+		return
+	}
+	since := lost.Add(-2 * time.Minute)
+	o := cfg.Options
+	var evs []event.Event
+	var cut bool
+	var err error
+	if side == event.Slack {
+		evs, cut, err = sc.CatchUp(ctx, p.SlackChannel, fmt.Sprintf("%d.000000", since.Unix()), o.CatchupMaxAge.Duration, o.CatchupMaxMessages)
+	} else {
+		evs, cut, err = dc.CatchUp(ctx, p.DiscordChannel, discordside.SnowflakeAt(since), o.CatchupMaxAge.Duration, o.CatchupMaxMessages)
+	}
+	if err != nil {
+		log.Error("reconnect catch-up failed", "pair", p.Name, "side", side, "err", err)
+		return
+	}
+	if cut {
+		log.Warn("reconnect catch-up cut short by its limits", "pair", p.Name, "side", side)
+	}
+	log.Info("reconnect catch-up", "pair", p.Name, "side", side, "since", since, "messages", len(evs))
+	for _, ev := range evs {
+		dispatch(ev)
+	}
 }
 
 func slashCommand(dir *identity.Directory) func(context.Context, slack.SlashCommand) string {

@@ -302,9 +302,22 @@ func (s *Store) ThreadBySlack(ctx context.Context, pairID, ts string) (Thread, b
 	return s.thread(ctx, `pair_id = ? AND slack_thread_ts = ?`, pairID, ts)
 }
 
-// ThreadByDiscord finds the Slack thread for a Discord thread ID.
+// ThreadByDiscord finds the Slack thread for a Discord thread ID. When
+// several Slack threads feed one Discord thread, it returns the earliest,
+// which is the one on the message's first part.
 func (s *Store) ThreadByDiscord(ctx context.Context, pairID, id string) (Thread, bool, error) {
-	return s.thread(ctx, `pair_id = ? AND discord_thread_id = ?`, pairID, id)
+	return s.thread(ctx, `pair_id = ? AND discord_thread_id = ? ORDER BY slack_thread_ts LIMIT 1`, pairID, id)
+}
+
+// SetFileShareTS records the ts of the message that shares an uploaded
+// file, once Slack reports it. It reports whether a part was waiting for it.
+func (s *Store) SetFileShareTS(ctx context.Context, fileID, ts string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE messages SET slack_ts = ? WHERE slack_file_id = ? AND slack_ts IS NULL`, ts, fileID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (s *Store) thread(ctx context.Context, where string, args ...any) (Thread, bool, error) {

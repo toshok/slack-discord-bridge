@@ -188,6 +188,11 @@ func TestDiscordToSlack(t *testing.T) {
 		{"math untouched", "2 * 3 * 4", "2 * 3 * 4", false},
 		{"masked link", "see [the docs](https://x.y/a?b=1&c=2)", "see <https://x.y/a?b=1&amp;c=2|the docs>", false},
 		{"masked link angle", "[docs](<https://x.y>)", "<https://x.y|docs>", false},
+		{"url in parens", "see the docs (https://example.com/a/b) for more", "see the docs (<https://example.com/a/b>) for more", false},
+		{"url then period", "go to https://example.com/page.", "go to <https://example.com/page>.", false},
+		{"url with balanced parens", "https://en.wikipedia.org/wiki/Go_(language)!", "<https://en.wikipedia.org/wiki/Go_(language)>!", false},
+		{"python prompt in code", "```py\n>>> import os\n>>> os.getcwd()\n```\nthat was it", "```&gt;&gt;&gt; import os\n&gt;&gt;&gt; os.getcwd()\n```\nthat was it", false},
+		{"quote after code", "```\nx\n```\n> quoted", "```x\n```\n&gt; quoted", false},
 		{"bare link", "go to https://x.y/a_b_c now", "go to <https://x.y/a_b_c> now", false},
 		{"suppressed link", "go to <https://x.y> now", "go to <https://x.y> now", true},
 		{"user linked", "hi <@111111111111111111>", "hi <@ULINKED>", false},
@@ -315,4 +320,20 @@ func TestSplit(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSplitNeverBreaksLinks(t *testing.T) {
+	label := strings.Repeat("word ", 30)
+	slackText := strings.Repeat("a", 3950) + " <https://example.com|" + label + ">"
+	for _, p := range Split(slackText, SlackLimit) {
+		if strings.Count(p, "<") != strings.Count(p, ">") {
+			t.Fatalf("slack link split: ...%q", p[max(0, len(p)-60):])
+		}
+	}
+	discordText := strings.Repeat("b", 1950) + " [" + label + "](https://example.com/x)"
+	for _, p := range Split(discordText, DiscordLimit) {
+		if strings.Count(p, "[") != strings.Count(p, "](") {
+			t.Fatalf("discord link split: ...%q", p[max(0, len(p)-60):])
+		}
+	}
 }

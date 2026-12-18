@@ -39,23 +39,34 @@ type Client struct {
 
 	connected atomic.Bool
 	dedup     *recent
+
+	mu         sync.Mutex
+	lostAt     time.Time         // when the connection last dropped
+	everUp     bool              // connected at least once
+	fileShares map[string]string // file ID -> ts of our share, from our own events
 }
+
+// HTTPTimeout bounds every Web API call, so one stalled request cannot hold
+// up a pair's queue. It is long enough for the largest file transfer.
+const HTTPTimeout = 2 * time.Minute
 
 // New builds a client. apiURL is "" except in tests. Call Init before use.
 func New(botToken, appToken, apiURL string, log *slog.Logger) *Client {
-	opts := []slack.Option{slack.OptionAppLevelToken(appToken)}
+	hc := &http.Client{Timeout: HTTPTimeout}
+	opts := []slack.Option{slack.OptionAppLevelToken(appToken), slack.OptionHTTPClient(hc)}
 	if apiURL == "" {
 		apiURL = slack.APIURL
 	} else {
 		opts = append(opts, slack.OptionAPIURL(apiURL))
 	}
 	return &Client{
-		api:      slack.New(botToken, opts...),
-		botToken: botToken,
-		http:     &http.Client{Timeout: 60 * time.Second},
-		apiURL:   apiURL,
-		log:      log.With("side", "slack"),
-		dedup:    newRecent(10000),
+		api:        slack.New(botToken, opts...),
+		botToken:   botToken,
+		http:       hc,
+		apiURL:     apiURL,
+		log:        log.With("side", "slack"),
+		dedup:      newRecent(10000),
+		fileShares: map[string]string{},
 	}
 }
 
@@ -87,6 +98,12 @@ type Handlers struct {
 	UserChanged    func(identity.SlackUser)
 	// SlashCommand returns the ephemeral reply text.
 	SlashCommand func(ctx context.Context, cmd slack.SlashCommand) string
+	// FileShared reports the ts at which one of the bridge's own uploads
+	// was shared, in case the upload call could not learn it in time.
+	FileShared func(fileID, ts string)
+	// Reconnected is called after the connection comes back, with the time
+	// it was lost, so events missed in between can be fetched.
+	Reconnected func(lostAt time.Time)
 }
 
 // Run connects with Socket Mode and handles events until ctx ends.
@@ -113,7 +130,12 @@ func (c *Client) Run(ctx context.Context, h Handlers) error {
 }
 
 func (c *Client) setConnected(v bool, state string) {
-	c.connected.Store(v)
+	was := c.connected.Swap(v)
+	if was && !v {
+		c.mu.Lock()
+		c.lostAt = time.Now()
+		c.mu.Unlock()
+	}
 	c.log.Info("connection state", "state", state)
 }
 
@@ -123,6 +145,38 @@ func (c *Client) handle(ctx context.Context, sm *socketmode.Client, evt socketmo
 		c.setConnected(false, "connecting")
 	case socketmode.EventTypeConnected:
 		c.setConnected(true, "connected")
+		c.mu.Lock()
+		lost, again := c.lostAt, c.everUp
+		c.everUp = true
+		c.mu.Unlock()
+		if again && h.Reconnected != nil {
+			if lost.IsZero() {
+				lost = time.Now()
+			}
+			go h.Reconnected(lost)
+		}
+	case socketmode.EventTypeErrorBadMessage:
+		// slack-go could not parse an envelope into its own types. The
+		// bridge parses events itself, so recover the envelope, ack it and
+		// handle it rather than let Slack retry and then drop it.
+		bad, ok := evt.Data.(*socketmode.ErrorBadMessage)
+		if !ok {
+			return
+		}
+		var env struct {
+			EnvelopeID string          `json:"envelope_id"`
+			Type       string          `json:"type"`
+			Payload    json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal(bad.Message, &env) != nil || env.EnvelopeID == "" {
+			c.log.Warn("unreadable socket message", "err", bad.Cause)
+			return
+		}
+		sm.Ack(socketmode.Request{EnvelopeID: env.EnvelopeID})
+		if env.Type == "events_api" {
+			c.log.Info("handling event slack-go could not parse", "cause", bad.Cause)
+			c.handleEventsAPI(ctx, env.Payload, h)
+		}
 	case socketmode.EventTypeConnectionError:
 		c.setConnected(false, "connection_error")
 	case socketmode.EventTypeDisconnect:
@@ -180,6 +234,10 @@ func (c *Client) handleEventsAPI(ctx context.Context, payload json.RawMessage, h
 		if !h.Allowed(m.Channel) {
 			return
 		}
+		if m.Subtype == "file_share" && c.Self.owns(&m) {
+			c.noteFileShare(&m, h)
+			return
+		}
 		if ev, ok := c.Translator.Message(ctx, &m); ok {
 			ev.DedupKey = env.EventID
 			h.Dispatch(ev)
@@ -209,6 +267,29 @@ func (c *Client) handleEventsAPI(ctx context.Context, payload json.RawMessage, h
 			h.UserChanged(toIdentity(su))
 		}
 	}
+}
+
+// noteFileShare records where one of the bridge's own uploads was shared.
+func (c *Client) noteFileShare(m *rawMsg, h Handlers) {
+	c.mu.Lock()
+	for _, f := range m.Files {
+		c.fileShares[f.ID] = m.TS
+	}
+	if len(c.fileShares) > 1000 {
+		clear(c.fileShares)
+	}
+	c.mu.Unlock()
+	if h.FileShared != nil {
+		for _, f := range m.Files {
+			h.FileShared(f.ID, m.TS)
+		}
+	}
+}
+
+func (c *Client) sharedAt(fileID string) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fileShares[fileID]
 }
 
 // =====================================================================
@@ -329,10 +410,14 @@ func (c *Client) UploadFile(ctx context.Context, channel, threadTS string, f rou
 	return up.FileID, c.shareTS(ctx, up.FileID, channel), nil
 }
 
-// shareTS polls for the ts of the message that shares a file. Slack processes
-// uploads asynchronously, so it may take a moment to appear.
+// shareTS waits for the ts of the message that shares a file. Slack processes
+// uploads asynchronously, so it may take a moment to appear: in files.info,
+// or as the bridge's own file_share event.
 func (c *Client) shareTS(ctx context.Context, fileID, channel string) string {
 	for i := 0; i < 8; i++ {
+		if ts := c.sharedAt(fileID); ts != "" {
+			return ts
+		}
 		f, _, _, err := c.api.GetFileInfoContext(ctx, fileID, 0, 0)
 		if err == nil {
 			for _, shares := range []map[string][]slack.ShareFileInfo{f.Shares.Public, f.Shares.Private} {
@@ -347,7 +432,10 @@ func (c *Client) shareTS(ctx context.Context, fileID, channel string) string {
 		case <-time.After(time.Duration(250*(i+1)) * time.Millisecond):
 		}
 	}
-	c.log.Warn("upload share ts not reported in time", "file", fileID)
+	if ts := c.sharedAt(fileID); ts != "" {
+		return ts
+	}
+	c.log.Warn("upload share ts not reported in time; will record it when the share event arrives", "file", fileID)
 	return ""
 }
 
@@ -398,6 +486,11 @@ func (c *Client) FetchMessage(ctx context.Context, channel, ts string) (*event.E
 	}
 	for _, m := range msgs {
 		if m.TS == ts {
+			if c.Self.owns(&m) {
+				// One of the bridge's own posts that it has no record of.
+				// Never treat it as a root to bridge: that would echo it.
+				return nil, fmt.Errorf("%w: own post %s", router.ErrNotFound, ts)
+			}
 			m.Channel = channel
 			ev, ok := c.Translator.newMessage(ctx, &m, event.Message)
 			if !ok {
@@ -409,6 +502,28 @@ func (c *Client) FetchMessage(ctx context.Context, channel, ts string) (*event.E
 		}
 	}
 	return nil, router.ErrNotFound
+}
+
+// FindPosted looks for a post of the bridge's that matches p, made since the
+// given time, after a failure that may have come after Slack accepted it.
+func (c *Client) FindPosted(ctx context.Context, channel string, p router.SlackPost, since time.Time) (string, bool) {
+	form := url.Values{"channel": {channel}, "oldest": {fmt.Sprintf("%d.000000", since.Unix())}, "limit": {"50"}}
+	method := "conversations.history"
+	if p.ThreadTS != "" {
+		method = "conversations.replies"
+		form.Set("ts", p.ThreadTS)
+	}
+	msgs, err := c.history(ctx, method, form)
+	if err != nil {
+		c.log.Warn("could not check for an earlier post", "err", err)
+		return "", false
+	}
+	for _, m := range msgs {
+		if c.Self.owns(&m) && m.Text == p.Text && (p.Username == "" || m.Username == p.Username) && m.TS != p.ThreadTS {
+			return m.TS, true
+		}
+	}
+	return "", false
 }
 
 func (c *Client) history(ctx context.Context, method string, form url.Values) ([]rawMsg, error) {
@@ -509,7 +624,7 @@ func (c *Client) callForm(ctx context.Context, method string, form url.Values, o
 	req.Header.Set("Authorization", "Bearer "+c.botToken)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return router.Retryable(fmt.Errorf("slack %s: %w", method, scrub(err)), 0)
+		return router.Ambiguous(fmt.Errorf("slack %s: %w", method, scrub(err)))
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
@@ -518,7 +633,7 @@ func (c *Client) callForm(ctx context.Context, method string, form url.Values, o
 		return router.Retryable(fmt.Errorf("slack %s: rate limited", method), after)
 	}
 	if resp.StatusCode >= 500 {
-		return router.Retryable(fmt.Errorf("slack %s: HTTP %d", method, resp.StatusCode), 0)
+		return router.Ambiguous(fmt.Errorf("slack %s: HTTP %d", method, resp.StatusCode))
 	}
 	var base struct {
 		OK    bool   `json:"ok"`
@@ -545,13 +660,15 @@ func classify(err error) error {
 	if errors.As(err, &rl) {
 		return router.Retryable(err, rl.RetryAfter)
 	}
+	// Server errors and network failures may come after Slack acted, so
+	// a post is looked for before it is sent again.
 	var sc slack.StatusCodeError
 	if errors.As(err, &sc) && sc.Code >= 500 {
-		return router.Retryable(err, 0)
+		return router.Ambiguous(err)
 	}
 	var ne net.Error
-	if errors.As(err, &ne) {
-		return router.Retryable(scrub(err), 0)
+	if errors.As(err, &ne) || errors.Is(err, context.DeadlineExceeded) {
+		return router.Ambiguous(scrub(err))
 	}
 	switch {
 	case isSlackErr(err, "cant_delete_message"), isSlackErr(err, "cant_update_message"):
@@ -559,7 +676,7 @@ func classify(err error) error {
 	case isSlackErr(err, "message_not_found"), isSlackErr(err, "file_not_found"), isSlackErr(err, "file_deleted"):
 		return fmt.Errorf("%w: %v", router.ErrNotFound, err)
 	case isSlackErr(err, "internal_error"), isSlackErr(err, "service_unavailable"), isSlackErr(err, "fatal_error"):
-		return router.Retryable(err, 0)
+		return router.Ambiguous(err)
 	}
 	return err
 }

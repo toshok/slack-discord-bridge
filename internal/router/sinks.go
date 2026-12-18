@@ -45,8 +45,12 @@ type SlackSink interface {
 	// Download fetches a Slack file using the bot token.
 	Download(ctx context.Context, f event.File) ([]byte, error)
 	// FetchMessage reads one message (used for thread roots the bridge
-	// never saw), returning it as a Message event.
+	// never saw), returning it as a Message event. It returns ErrNotFound
+	// for the bridge's own posts: those are never a root to re-bridge.
 	FetchMessage(ctx context.Context, channel, ts string) (*event.Event, error)
+	// FindPosted looks for a post the bridge just made that matches m,
+	// after a failure that may have happened after Slack accepted it.
+	FindPosted(ctx context.Context, channel string, m SlackPost, since time.Time) (ts string, ok bool)
 }
 
 // DiscordPost is a message to post to Discord as someone, through the
@@ -79,6 +83,9 @@ type DiscordSink interface {
 	FetchMessage(ctx context.Context, channelID, messageID string) (*event.Event, error)
 	// UploadLimit is the largest file Discord accepts from the webhook.
 	UploadLimit() int64
+	// FindPosted looks for a webhook post the bridge just made that matches
+	// m, after a failure that may have happened after Discord accepted it.
+	FindPosted(ctx context.Context, threadID string, m DiscordPost, since time.Time) (messageID string, ok bool)
 }
 
 // ErrCannotDelete is returned by SlackSink.DeleteMessage when Slack will not
@@ -93,6 +100,9 @@ var ErrNotFound = errors.New("not found")
 type RetryableError struct {
 	Err   error
 	After time.Duration // zero means use backoff
+	// Ambiguous marks a failure (timeout, server error) that may have come
+	// after the platform acted. A post is checked for before it is retried.
+	Ambiguous bool
 }
 
 func (e *RetryableError) Error() string {
@@ -104,10 +114,18 @@ func (e *RetryableError) Error() string {
 
 func (e *RetryableError) Unwrap() error { return e.Err }
 
-// Retryable wraps err as retryable.
+// Retryable wraps err as retryable: the platform did not act (a rate limit).
 func Retryable(err error, after time.Duration) error {
 	if err == nil {
 		return nil
 	}
 	return &RetryableError{Err: err, After: after}
+}
+
+// Ambiguous wraps err as retryable, but the platform may have acted.
+func Ambiguous(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &RetryableError{Err: err, Ambiguous: true}
 }

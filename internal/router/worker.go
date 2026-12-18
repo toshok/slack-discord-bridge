@@ -161,6 +161,29 @@ func (w *Worker) retry(ctx context.Context, op string, f func() error) error {
 	return fmt.Errorf("%s: %w", op, err)
 }
 
+// retryPost is retry for calls that create a message. After an ambiguous
+// failure the message may already exist, so it looks before posting again:
+// a retry must never produce a duplicate.
+func (w *Worker) retryPost(ctx context.Context, op string, post func() (string, error), find func(since time.Time) (string, bool)) (string, error) {
+	since := time.Now().Add(-5 * time.Second)
+	var id string
+	checked := false
+	err := w.retry(ctx, op, func() error {
+		if checked {
+			if found, ok := find(since); ok {
+				id = found
+				return nil
+			}
+		}
+		var err error
+		id, err = post()
+		var re *RetryableError
+		checked = errors.As(err, &re) && re.Ambiguous
+		return err
+	})
+	return id, err
+}
+
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -263,8 +286,7 @@ func (w *Worker) postSlackToDiscord(ctx context.Context, ev event.Event, threadI
 		if i == 0 && len(batches) > 0 {
 			p.Files = batches[0]
 		}
-		var id string
-		err := w.retry(ctx, "discord post", func() (err error) { id, err = w.Discord.Post(ctx, threadID, p); return })
+		id, err := w.postDiscord(ctx, "discord post", threadID, p)
 		if err != nil {
 			if len(parts) > 0 {
 				w.Log.Error("message partly bridged", "posted_parts", len(parts), "err", err)
@@ -278,14 +300,26 @@ func (w *Worker) postSlackToDiscord(ctx context.Context, ev event.Event, threadI
 		p := post
 		p.Files = batch
 		p.Pings = nil
-		var id string
-		if err := w.retry(ctx, "discord post files", func() (err error) { id, err = w.Discord.Post(ctx, threadID, p); return }); err != nil {
+		id, err := w.postDiscord(ctx, "discord post files", threadID, p)
+		if err != nil {
 			w.Log.Error("attachments not bridged", "err", err)
 			break
 		}
 		record(id, true)
 	}
 	return parts, nil
+}
+
+func (w *Worker) postDiscord(ctx context.Context, op, threadID string, p DiscordPost) (string, error) {
+	return w.retryPost(ctx, op,
+		func() (string, error) { return w.Discord.Post(ctx, threadID, p) },
+		func(since time.Time) (string, bool) { return w.Discord.FindPosted(ctx, threadID, p, since) })
+}
+
+func (w *Worker) postSlack(ctx context.Context, op string, p SlackPost) (string, error) {
+	return w.retryPost(ctx, op,
+		func() (string, error) { return w.Slack.PostMessage(ctx, w.Pair.SlackChannel, p) },
+		func(since time.Time) (string, bool) { return w.Slack.FindPosted(ctx, w.Pair.SlackChannel, p, since) })
 }
 
 func batchesAfterFirst(b [][]Upload) [][]Upload {
@@ -370,6 +404,12 @@ func (w *Worker) discordThreadFor(ctx context.Context, slackThreadTS string) (st
 			rootEv, err = w.Slack.FetchMessage(ctx, w.Pair.SlackChannel, slackThreadTS)
 			return
 		})
+		if errors.Is(err, ErrNotFound) {
+			// Gone, or one of the bridge's own posts it has no record of:
+			// never re-bridge it. The reply still arrives, at top level.
+			w.Log.Warn("thread root unavailable; reply posted at top level", "thread", slackThreadTS)
+			return "", nil
+		}
 		if err != nil {
 			return "", fmt.Errorf("thread root %s: %w", slackThreadTS, err)
 		}
@@ -378,7 +418,8 @@ func (w *Worker) discordThreadFor(ctx context.Context, slackThreadTS string) (st
 			return "", err
 		}
 		if len(root) == 0 {
-			return "", fmt.Errorf("thread root %s had nothing to bridge", slackThreadTS)
+			w.Log.Warn("thread root had nothing to bridge; reply posted at top level", "thread", slackThreadTS)
+			return "", nil
 		}
 		if err := w.Store.SaveParts(ctx, root); err != nil {
 			return "", err
@@ -389,6 +430,14 @@ func (w *Worker) discordThreadFor(ctx context.Context, slackThreadTS string) (st
 		// The root's Discord side is itself inside a thread; Discord cannot
 		// nest threads, so keep replies in that thread.
 		return starter.DiscordChannelID, nil
+	}
+	// The message may already have a Discord thread, opened from a reply
+	// under another of its Slack parts (a Discord post's text and its file
+	// are separate Slack messages). Join it rather than open another.
+	if t, ok, err := w.Store.ThreadByDiscord(ctx, w.Pair.Name, starter.DiscordMessageID); err != nil {
+		return "", err
+	} else if ok {
+		return t.DiscordThreadID, w.Store.SaveThread(ctx, store.Thread{PairID: w.Pair.Name, SlackThreadTS: slackThreadTS, DiscordThreadID: t.DiscordThreadID})
 	}
 	name := w.threadName(ctx, rootEv, slackThreadTS, starter)
 	var threadID string
@@ -458,12 +507,15 @@ func (w *Worker) slackEdit(ctx context.Context, ev event.Event) ([]string, error
 	}
 	rendered := w.renderForDiscord(ev)
 	texts := format.Split(rendered.Text, format.DiscordLimit)
-	newParts, ids, err := w.applyEdit(ctx, parts, texts,
+	if rendered.Text == "" {
+		texts = nil
+	}
+	newParts, ids, err := w.applyEdit(ctx, parts, texts, true, len(ev.Files) > 0,
 		func(p store.Part, text string) error {
 			return w.Discord.Edit(ctx, w.threadOf(p), p.DiscordMessageID, text, rendered.Pings)
 		},
 		func(p store.Part, text string) (store.Part, error) {
-			id, err := w.Discord.Post(ctx, w.threadOf(p), DiscordPost{
+			id, err := w.postDiscord(ctx, "discord post extra part", w.threadOf(p), DiscordPost{
 				Text: text, Username: w.discordName(ev.Author.Name), AvatarURL: ev.Author.AvatarURL, Pings: rendered.Pings,
 			})
 			p.DiscordMessageID = id
@@ -487,8 +539,15 @@ func (w *Worker) slackEdit(ctx context.Context, ev event.Event) ([]string, error
 // applyEdit rewrites a message's text parts after an edit, separately for
 // each place the message was posted (a thread, and possibly a broadcast
 // copy in the channel). It edits what exists, posts extra parts, and deletes
-// parts no longer needed. Files-only parts are left alone.
-func (w *Worker) applyEdit(ctx context.Context, parts []store.Part, texts []string,
+// parts no longer needed.
+//
+// inline says whether attachments live inside a message that can also carry
+// text (Discord) rather than in separate file shares (Slack). Inline, an
+// attachments-only message takes added text, and removing all text clears
+// that message rather than deleting it. Otherwise text parts are posted or
+// deleted around the file parts, which are left alone. withFiles says the
+// edited message still has attachments.
+func (w *Worker) applyEdit(ctx context.Context, parts []store.Part, texts []string, inline, withFiles bool,
 	edit func(store.Part, string) error,
 	post func(store.Part, string) (store.Part, error),
 	del func(store.Part) error,
@@ -497,37 +556,85 @@ func (w *Worker) applyEdit(ctx context.Context, parts []store.Part, texts []stri
 	var out []store.Part
 	var ids []string
 	var order []string
-	groups := map[string][]store.Part{}
+	seen := map[string]bool{}
+	textParts := map[string][]store.Part{}
+	fileParts := map[string][]store.Part{}
 	nextIndex := 0
 	for _, p := range parts {
 		nextIndex = max(nextIndex, p.PartIndex+1)
-		if p.FilesOnly {
-			out = append(out, p)
-			continue
-		}
 		k := place(p)
-		if _, ok := groups[k]; !ok {
+		if !seen[k] {
+			seen[k] = true
 			order = append(order, k)
 		}
-		groups[k] = append(groups[k], p)
+		if p.FilesOnly {
+			fileParts[k] = append(fileParts[k], p)
+		} else {
+			textParts[k] = append(textParts[k], p)
+		}
+	}
+	doEdit := func(p store.Part, text string) error {
+		if err := w.retry(ctx, "edit", func() error { return edit(p, text) }); err != nil {
+			return err
+		}
+		ids = append(ids, partID(p))
+		return nil
+	}
+	doDelete := func(p store.Part) {
+		if err := w.retry(ctx, "delete surplus part", func() error { return del(p) }); err != nil && !errors.Is(err, ErrNotFound) {
+			w.Log.Warn("surplus part not deleted", "err", err)
+		}
 	}
 	for _, k := range order {
-		g := groups[k]
-		for i, text := range texts {
-			if i < len(g) {
-				if err := w.retry(ctx, "edit", func() error { return edit(g[i], text) }); err != nil {
+		g, files := textParts[k], fileParts[k]
+		if inline && len(g) == 0 && len(files) > 0 && len(texts) > 0 {
+			g, files = files[:1], files[1:] // the attachments' message takes the new text
+		}
+		out = append(out, files...)
+		if len(texts) == 0 {
+			start := 0
+			if inline && withFiles && len(g) > 0 {
+				// Keep the first message with its attachments, without text.
+				if err := doEdit(g[0], ""); err != nil {
 					return nil, nil, err
 				}
-				out = append(out, g[i])
-				ids = append(ids, partID(g[i]))
+				p := g[0]
+				p.FilesOnly = true
+				out = append(out, p)
+				start = 1
+			} else if len(g) > 0 && len(files) == 0 {
+				// Nothing else is left at this place: keep the first part so
+				// threads and reactions stay anchored.
+				out = append(out, g[0])
+				start = len(g)
+			}
+			for _, p := range g[start:] {
+				doDelete(p)
+			}
+			continue
+		}
+		for i, text := range texts {
+			if i < len(g) {
+				if err := doEdit(g[i], text); err != nil {
+					return nil, nil, err
+				}
+				p := g[i]
+				p.FilesOnly = false
+				out = append(out, p)
 				continue
 			}
-			tmpl := g[len(g)-1]
-			tmpl.PartIndex = nextIndex
-			tmpl.FilesOnly = false
+			var tmpl store.Part
+			switch {
+			case len(g) > 0:
+				tmpl = g[len(g)-1]
+			case len(files) > 0:
+				tmpl = files[0]
+			default:
+				tmpl = parts[0]
+			}
+			tmpl.PartIndex, tmpl.FilesOnly, tmpl.SlackFileID = nextIndex, false, ""
 			nextIndex++
-			var np store.Part
-			err := w.retry(ctx, "post extra part", func() (err error) { np, err = post(tmpl, text); return })
+			np, err := post(tmpl, text)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -535,14 +642,7 @@ func (w *Worker) applyEdit(ctx context.Context, parts []store.Part, texts []stri
 			ids = append(ids, partID(np))
 		}
 		for i := len(texts); i < len(g); i++ {
-			if i == 0 {
-				// Never delete the first part: it anchors threads and reactions.
-				out = append(out, g[0])
-				continue
-			}
-			if err := w.retry(ctx, "delete surplus part", func() error { return del(g[i]) }); err != nil {
-				w.Log.Warn("surplus part not deleted", "err", err)
-			}
+			doDelete(g[i])
 		}
 	}
 	return out, ids, nil
@@ -668,10 +768,13 @@ var quoteMention = regexp.MustCompile(`^<@[UW][A-Z0-9]+>$`)
 // so they get the notification a Discord reply would have given them.
 func (w *Worker) quoteLine(ctx context.Context, ref *event.Reference) string {
 	who := "*" + format.EscapeSlack(ref.AuthorName) + "*"
-	if parts, err := w.Store.MessageByDiscord(ctx, w.Pair.Name, ref.MessageID); err == nil && len(parts) > 0 && parts[0].Origin == store.OriginSlack {
+	if parts, err := w.Store.MessageByDiscord(ctx, w.Pair.Name, ref.MessageID); err == nil && len(parts) > 0 &&
+		parts[0].Origin == store.OriginSlack && isSlackUserID(parts[0].OriginUserID) {
 		who = "<@" + parts[0].OriginUserID + ">"
-	} else if m := w.Resolver.DiscordUser(ref.AuthorID); ref.AuthorID != "" && quoteMention.MatchString(m) {
-		who = m // a linked Discord user is pinged on Slack too
+	} else if ref.AuthorID != "" {
+		if m := w.Resolver.DiscordUser(ref.AuthorID); quoteMention.MatchString(m) {
+			who = m // a linked Discord user is pinged on Slack too
+		}
 	}
 	snippet := format.Snippet(ref.Text, 100)
 	if snippet == "" {
@@ -680,6 +783,12 @@ func (w *Worker) quoteLine(ctx context.Context, ref *event.Reference) string {
 		snippet = format.DiscordToSlack(snippet, w.Resolver).Text
 	}
 	return "&gt; " + who + ": " + strings.ReplaceAll(snippet, "\n", " ")
+}
+
+// isSlackUserID reports whether id is a person (U…/W…), not a bot (B…),
+// which cannot be mentioned.
+func isSlackUserID(id string) bool {
+	return strings.HasPrefix(id, "U") || strings.HasPrefix(id, "W")
 }
 
 func discordHash(ev event.Event) string {
@@ -710,12 +819,8 @@ func (w *Worker) postDiscordToSlack(ctx context.Context, ev event.Event, threadT
 		})
 	}
 	for _, t := range texts {
-		var ts string
-		err := w.retry(ctx, "slack post", func() (err error) {
-			ts, err = w.Slack.PostMessage(ctx, w.Pair.SlackChannel, SlackPost{
-				Text: t, ThreadTS: threadTS, Username: username, IconURL: icon, NoUnfurl: rendered.NoUnfurl,
-			})
-			return
+		ts, err := w.postSlack(ctx, "slack post", SlackPost{
+			Text: t, ThreadTS: threadTS, Username: username, IconURL: icon, NoUnfurl: rendered.NoUnfurl,
 		})
 		if err != nil {
 			if len(parts) > 0 {
@@ -820,18 +925,23 @@ func (w *Worker) discordEdit(ctx context.Context, ev event.Event) ([]string, err
 	}
 	rendered := w.renderForSlack(ctx, ev)
 	texts := format.Split(rendered.Text, format.SlackLimit)
+	if rendered.Text == "" {
+		texts = nil
+	}
 	threadTS := ""
 	if parts[0].DiscordChannelID != w.Pair.DiscordChannel {
 		if t, ok, _ := w.Store.ThreadByDiscord(ctx, w.Pair.Name, parts[0].DiscordChannelID); ok {
 			threadTS = t.SlackThreadTS
 		}
+	} else if ev.ReplyTo != nil && w.Opts.DiscordReplyMode == "thread" {
+		threadTS = w.slackThreadOfDiscordMessage(ctx, ev.ReplyTo.MessageID)
 	}
-	newParts, ids, err := w.applyEdit(ctx, parts, texts,
+	newParts, ids, err := w.applyEdit(ctx, parts, texts, false, len(ev.Files) > 0,
 		func(p store.Part, text string) error {
 			return w.Slack.UpdateMessage(ctx, w.Pair.SlackChannel, p.SlackTS, text)
 		},
 		func(p store.Part, text string) (store.Part, error) {
-			ts, err := w.Slack.PostMessage(ctx, w.Pair.SlackChannel, SlackPost{
+			ts, err := w.postSlack(ctx, "slack post extra part", SlackPost{
 				Text: text, ThreadTS: threadTS, Username: w.slackName(ev.Author.Name), IconURL: ev.Author.AvatarURL, NoUnfurl: rendered.NoUnfurl,
 			})
 			p.SlackTS = ts
