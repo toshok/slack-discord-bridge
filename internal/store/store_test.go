@@ -5,8 +5,8 @@ import (
 	"crypto/rand"
 	"errors"
 	"math/big"
-	"strings"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )

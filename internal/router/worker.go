@@ -827,7 +827,9 @@ func (w *Worker) discordEdit(ctx context.Context, ev event.Event) ([]string, err
 		}
 	}
 	newParts, ids, err := w.applyEdit(ctx, parts, texts,
-		func(p store.Part, text string) error { return w.Slack.UpdateMessage(ctx, w.Pair.SlackChannel, p.SlackTS, text) },
+		func(p store.Part, text string) error {
+			return w.Slack.UpdateMessage(ctx, w.Pair.SlackChannel, p.SlackTS, text)
+		},
 		func(p store.Part, text string) (store.Part, error) {
 			ts, err := w.Slack.PostMessage(ctx, w.Pair.SlackChannel, SlackPost{
 				Text: text, ThreadTS: threadTS, Username: w.slackName(ev.Author.Name), IconURL: ev.Author.AvatarURL, NoUnfurl: rendered.NoUnfurl,

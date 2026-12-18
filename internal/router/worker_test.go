@@ -213,9 +213,9 @@ func (fakeResolver) SlackUser(id, label string) (string, string) {
 	}
 	return "@" + strings.ToLower(id), ""
 }
-func (fakeResolver) SlackChannel(id, label string) string              { return "#" + label }
-func (fakeResolver) SlackUsergroup(id, label string) string            { return label }
-func (fakeResolver) DiscordMemberByName(name string) (string, bool)    { return "", false }
+func (fakeResolver) SlackChannel(id, label string) string           { return "#" + label }
+func (fakeResolver) SlackUsergroup(id, label string) string         { return label }
+func (fakeResolver) DiscordMemberByName(name string) (string, bool) { return "", false }
 func (fakeResolver) DiscordEmoji(name string) (string, bool) {
 	if name == "partyparrot" {
 		return "<a:partyparrot:600000000000000000>", true
@@ -762,5 +762,33 @@ func TestSerialOrderingThroughQueue(t *testing.T) {
 		if p.ThreadID == "" {
 			t.Fatal("reply overtook its root")
 		}
+	}
+}
+
+func TestCatchUpReplayIsExactlyOnce(t *testing.T) {
+	h := newHarness(t)
+	// Bridged live before the restart.
+	h.handle(slackMsg("1.000001", "UALICE", "before"))
+	h.handle(discordMsg("400000000000000001", "201", "before too"))
+	// After the restart, catch-up replays overlapping history from both sides.
+	h.w = h.newWorker()
+	for _, ev := range []event.Event{
+		slackMsg("1.000001", "UALICE", "before"),
+		slackMsg("1.000002", "UALICE", "missed on slack"),
+		discordMsg("400000000000000001", "201", "before too"),
+		discordMsg("400000000000000002", "201", "missed on discord"),
+	} {
+		ev.Catchup = true
+		h.handle(ev)
+	}
+	if n := len(h.discord.ops("post")); n != 2 {
+		t.Fatalf("discord posts %d, want 2", n)
+	}
+	if n := len(h.slack.ops("post")); n != 2 {
+		t.Fatalf("slack posts %d, want 2", n)
+	}
+	c, _, _ := h.store.Cursor(context.Background(), "main")
+	if c.SlackTS != "1.000002" || c.DiscordMessageID != "400000000000000002" {
+		t.Fatalf("cursor %+v", c)
 	}
 }
